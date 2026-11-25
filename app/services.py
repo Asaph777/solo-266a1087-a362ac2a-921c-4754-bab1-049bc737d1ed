@@ -8,6 +8,18 @@
    回滚，原账保留。
 3. 重送幂等：同批号 + 同退单号 + 同号段直接回放原单，不产生新账目行。
 4. 撤销按建单时固化的原金额冲回，释放原号段（status -> revoked）。
+
+重送的只读快路径
+================
+幂等回放、已撤销单号复用冲突、同号改号段冲突这三类结果只取决于**已提交**的
+数据，因此先在普通只读连接上判定，不申请写锁：WAL 下读不阻塞于另一连接持有的
+``BEGIN IMMEDIATE``，写锁被别的入账占用时重送仍能立即拿到原接口的幂等结果。
+读路径上的号段查找走 ``idx_seg_order``，只取该单自己的号段，工作量不随同批
+其他退单的号段数线性增长。
+
+只读连接只能看到已提交事务：首单尚未提交时它对快路径不可见，请求自然落入
+写事务等待并接受权威判定——首单提交后按生效状态判重，首单回滚后后到的合法
+请求仍可入账。写事务内的校验保持不变，作为最终权威，杜绝检查时序窗口。
 """
 
 from __future__ import annotations
@@ -108,6 +120,13 @@ def create_refund(payload: RefundCreate) -> RefundOut:
         prev_last = last_no
 
     with get_conn() as conn:
+        # 只读快路径：仅依据已提交数据回放/拒绝，不申请写锁。WAL 下读不
+        # 等待他人持有的 BEGIN IMMEDIATE，写锁被另一笔入账占用时，有效单的
+        # 原样重送、已撤销单号的复用冲突仍能立即返回原接口结果。
+        replay = _committed_refund_fast_path(conn, payload, normalized)
+        if replay is not None:
+            return replay
+
         # 查批次、幂等判定、重叠校验、号段写入、记账全部在同一立即型
         # 写事务内完成：并发写者在 BEGIN IMMEDIATE 处串行，杜绝
         # “先查后写”的检查时序窗口（TOCTOU）。
@@ -212,6 +231,12 @@ def create_refund(payload: RefundCreate) -> RefundOut:
 
 def reverse_refund(payload: ReversalCreate) -> ReversalOut:
     with get_conn() as conn:
+        # 只读快路径：已撤销单的再次撤销只回放原撤销结果（不写账），
+        # 无需写锁，写锁被占用时也能立即返回幂等结果。
+        replay = _committed_reversal_fast_path(conn, payload)
+        if replay is not None:
+            return replay
+
         # 状态判定与状态翻转、冲回记账在同一写事务内，并发撤销在
         # BEGIN IMMEDIATE 处串行，第二个撤销只能看到 revoked 并走幂等回放。
         with write_tx(conn):
@@ -333,6 +358,78 @@ def batch_ledger(batch_no: str) -> BatchLedgerOut:
 
 
 # ---------------------------------------------------------------- 内部工具
+
+def _committed_refund_fast_path(
+    conn: sqlite3.Connection,
+    payload: RefundCreate,
+    normalized: list[tuple[int, int]],
+) -> RefundOut | None:
+    """基于已提交数据的只读重送判定（不申请写锁）。
+
+    命中已提交退单时按原规则返回：
+
+    * 已撤销单的退单号复用（无论号段）→ 409；
+    * active 单但号段与重送不同（同号更改号段）→ 409；
+    * active 单且号段完全一致 → 回放原单（``idempotent=true``）。
+
+    批次/退单不存在、或首单尚在另一连接的未提交写事务中时返回 ``None``，
+    交由写事务做权威判定与入账。
+    """
+    batch = conn.execute(
+        "SELECT * FROM batches WHERE batch_no = ?", (payload.batch_no,)
+    ).fetchone()
+    if batch is None:
+        # 与写路径一致：批号不存在由写事务返回 404（写锁释放后仍会判定）。
+        return None
+    existing = conn.execute(
+        "SELECT * FROM refund_orders WHERE batch_no = ? AND refund_no = ?",
+        (payload.batch_no, payload.refund_no),
+    ).fetchone()
+    if existing is None:
+        # 首单可能尚未提交：未提交行对本只读连接不可见，绝不视为重送，
+        # 留给写事务按最终生效状态权威处理。
+        return None
+    if existing["status"] == "revoked":
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"退单号 {payload.refund_no} 已用于已撤销退单，请更换退单号",
+        )
+    # 走 idx_seg_order 索引，只取该单自己的号段行；
+    # 不扫描同批其他退单的号段。
+    existing_segs = _order_segments(conn, existing["id"])
+    if [
+        (s["first_ticket"], s["last_ticket"]) for s in existing_segs
+    ] != normalized:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"退单号 {payload.refund_no} 已存在且号段不同",
+        )
+    return _refund_out(conn, existing, idempotent=True)
+
+
+def _committed_reversal_fast_path(
+    conn: sqlite3.Connection, payload: ReversalCreate
+) -> ReversalOut | None:
+    """已撤销单的再次撤销：只读回放原撤销结果（不申请写锁、不写账）。
+
+    退单不存在（含首单尚未提交的情形）或仍为 active 时返回 ``None``，
+    由写事务权威处理：撤销必须串行翻转状态并记账。
+    """
+    order = conn.execute(
+        "SELECT * FROM refund_orders WHERE batch_no = ? AND refund_no = ?",
+        (payload.batch_no, payload.refund_no),
+    ).fetchone()
+    if order is None or order["status"] != "revoked":
+        return None
+    return ReversalOut(
+        batch_no=payload.batch_no,
+        refund_no=payload.refund_no,
+        status="revoked",
+        released_amount=order["amount"],
+        idempotent=True,
+        revoked_at=order["revoked_at"],
+    )
+
 
 def _get_batch(conn: sqlite3.Connection, batch_no: str) -> sqlite3.Row:
     row = conn.execute(

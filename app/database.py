@@ -64,6 +64,12 @@ CREATE INDEX IF NOT EXISTS idx_seg_batch_start
 CREATE INDEX IF NOT EXISTS idx_seg_batch_end
     ON refund_segments(batch_no, last_ticket);
 
+-- 重放退单时按 order_id 取该单自己的号段（覆盖 ORDER BY first_ticket）：
+-- 工作量只与该单号段数相关，不随同批其他退单的号段数增长。
+-- 增量索引：旧库 init_db 时自动补建，不迁移/改动任何既有数据。
+CREATE INDEX IF NOT EXISTS idx_seg_order
+    ON refund_segments(order_id, first_ticket);
+
 CREATE INDEX IF NOT EXISTS idx_orders_batch ON refund_orders(batch_no);
 
 CREATE TABLE IF NOT EXISTS ledger_entries (
